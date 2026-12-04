@@ -540,7 +540,7 @@ class TimesheetPage(tk.Frame):
         self._loaded_context: dict[str, Any] = {}
 
         self._auto_save_job = None
-        self._auto_save_delay_ms = 8000
+        self._auto_save_delay_ms = 20000
         self._saving = False
         self._save_queued = False
         
@@ -5069,7 +5069,10 @@ class TimesheetPage(tk.Frame):
                 self._load_lock_state()
                 self._capture_locked_hours_snapshot()
             except Exception as e:
-                logger.exception("Ошибка сохранения табеля в БД")
+                logger.exception("Ошибка сохранения табеля в БД из-за сети или сбоя")
+                err_msg = str(e)
+                if "connection" in err_msg.lower() or "timeout" in err_msg.lower() or "closed" in err_msg.lower():
+                    return fail("Сетевая ошибка: потеряна связь с сервером БД.\nПроверьте интернет-соединение или VPN.", level="error")
                 return fail(f"Ошибка сохранения в БД:\n{e}", level="error")
 
             try:
