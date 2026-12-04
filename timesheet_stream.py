@@ -1,45 +1,3 @@
-"""
-timesheet_stream.py
-
-Пошаговая (chunked) загрузка строк табеля из PostgreSQL.
-
-Зачем это нужно
----------------
-Старый путь (`load_timesheet_full_by_header_id`,
-`load_timesheet_rows_with_schedule_by_header_id`, `load_timesheet_rows_from_db`)
-делает один `cur.fetchall()`: psycopg2 вычитывает ВСЕ строки в память, а
-libpq отдаёт их крупными TCP-сегментами подряд. На канале с потерями
-(удалённый сотрудник, VPN, нестабильный «последний километр») это даёт:
-
-  - переполнение буфера промежуточного роутера / CPE;
-  - серию retransmit, SACK-блоков и RTO-пауз;
-  - «залипание» TCP-окна на секунды — UI замирает, пользователь видит фриз.
-
-Данные от этого не меняются, поэтому лечится не «оптимизацией запроса»,
-а размером порции, которую мы за один round-trip забираем из сети.
-
-Два способа читать те же строки малыми порциями
------------------------------------------------
-1) iter_timesheet_rows_stream() — server-side (named) cursor.
-   Одна транзакция, но за каждый round-trip приходит `itersize` строк.
-   Держит соединение и снимок открытыми всё время чтения, поэтому
-   годится для фоновых задач/экспорта, где UI не ждёт.
-
-2) iter_timesheet_rows_paged() — пагинация короткими транзакциями.
-   Между страницами соединение возвращается в пул, состояние
-   "idle in transaction" не держится, в сеть уходит по page_size строк.
-   ЭТО РЕКОМЕНДУЕМЫЙ ПУТЬ ДЛЯ GUI.
-
-Порции настраиваются без пересборки:
-    TIMESHEET_STREAM_CHUNK=25   (named cursor, строк за round-trip)
-    TIMESHEET_PAGE_SIZE=40      (пагинация, строк на страницу)
-
-При 25–40 строках на round-trip средняя строка табеля (~31 ячейка часов
-+ ФИО + табельный) занимает порядка 0.8–1.5 КБ, то есть 25–60 КБ на пакет —
-это далеко ниже порога, на котором начинают теряться сегменты на плохом
-канале, и не вызывает фризов отрисовки.
-"""
-
 from __future__ import annotations
 
 import logging
@@ -228,47 +186,13 @@ def _pick_schedule(
 # Публичный API
 # ============================================================
 
-def load_timesheet_header_meta(
-    object_id: Optional[str],
-    object_addr: str,
-    department: Optional[str],
-    year: int,
-    month: int,
-    user_id: int,
-) -> Optional[Dict[str, Any]]:
-    """
-    Лёгкая загрузка заголовка табеля БЕЗ строк.
-
-    Возвращает:
-        {
-            "id", "object_id", "object_addr", "department",
-            "year", "month", "user_id", "object_db_id",
-            "lock_level", "updated_at", "row_count"
-        }
-    или None, если табель по ключу не найден.
-
-    `row_count` даёт UI прогресс и позволяет отличить «пустой табель»
-    от «данные ещё едут».
-    """
+def load_timesheet_header_meta(object_id, object_addr, department, year, month, user_id):
     header_id = find_timesheet_header_id(
-        object_id,
-        object_addr,
-        department,
-        int(year),
-        int(month),
-        int(user_id),
+        object_id, object_addr, department, int(year), int(month), int(user_id)
     )
     if header_id is None:
         return None
-
-    with db_cursor() as (_conn, cur):
-        cur.execute(_HEADER_META_SQL, (int(header_id),))
-        row = cur.fetchone()
-
-    if not row:
-        return None
-
-    return _map_header_row(row)
+    return load_timesheet_header_meta_by_id(header_id)
 
 
 def count_timesheet_rows(header_id: int) -> int:
@@ -468,6 +392,21 @@ def iter_timesheet_rows_paged(
 
         offset += size
 
+def load_timesheet_header_meta_by_id(header_id: int) -> Optional[Dict[str, Any]]:
+    """
+    Мета табеля по первичному ключу.
+    Нужна там, где табель открывают из реестра и id уже известен —
+    переименованное подразделение или адрес при поиске по ключу
+    могут дать другой (или вообще никакой) табель.
+    """
+    with db_cursor() as (_conn, cur):
+        cur.execute(_HEADER_META_SQL, (int(header_id),))
+        row = cur.fetchone()
+
+    if not row:
+        return None
+
+    return _map_header_row(row)
 
 def load_timesheet_rows_chunked(
     header_id: int,
@@ -516,4 +455,5 @@ __all__ = [
     "iter_timesheet_rows_stream",
     "iter_timesheet_rows_paged",
     "load_timesheet_rows_chunked",
+    "load_timesheet_header_meta_by_id",
 ]
