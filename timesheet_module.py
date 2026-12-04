@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import tempfile
+import time
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -20,6 +21,7 @@ from timesheet_stream import (
     load_timesheet_header_meta_by_id,
     iter_timesheet_rows_paged,
     get_timesheet_header_version,
+    to_grid_row,
 )
 
 from timesheet_common import (
@@ -129,12 +131,7 @@ TS_COLORS.setdefault("btn_save_fg", "#ffffff")
 
         # Сколько строк дорисовывать за один тик событийного цикла.
 _STREAM_ROWS_PER_TICK = 20
-        
-        # Индексы первых колонок грида.
-        # Если у тебя перед ФИО есть колонка с номером строки — поставь 1 и 2.
-_STREAM_COL_FIO = 0
-_STREAM_COL_TBN = 1
-_STREAM_COL_HOURS = 2
+_STREAM_VERSION_CHECK_S = 1.5
 
 
 def _set_timesheet_tab_title(app_ref, key: str, header: Dict[str, Any]):
@@ -557,12 +554,20 @@ class TimesheetPage(tk.Frame):
 
         self._auto_save_job = None
         self._auto_save_delay_ms = 20000
+        self._saving = False
+        self._save_queued = False
+
         self._load_iter = None
         self._load_header_id = None
         self._load_total = 0
         self._load_done = 0
         self._load_version = None
         self._load_key = None
+        self._load_buffer = []
+        self._load_token = 0
+        self._loading = False
+        self._version_checked_at = 0.0
+        self._reload_attempts = 0
         self._load_progress_text = ""
       
         self._fit_job = None
@@ -611,6 +616,7 @@ class TimesheetPage(tk.Frame):
     # --------------------------------------------------------
 
     def destroy(self):
+        self._stop_load_stream()
         for attr in ("_auto_save_job", "_fit_job", "_filter_job"):
             job = getattr(self, attr, None)
             if job is not None:
@@ -685,6 +691,9 @@ class TimesheetPage(tk.Frame):
     
     
     def _is_cell_editable(self, row_index: int, day_index: int) -> bool:
+        if self._loading:
+            return False 
+            
         if self._can_edit_locked_timesheet():
             return True
     
@@ -1179,8 +1188,10 @@ class TimesheetPage(tk.Frame):
             logger.exception("Не удалось переключить режим подсветки графиков в гриде")
 
         try:
-            self._apply_schedule_maps_to_rows(self.model_rows_all)
-            self._apply_filter()
+            self._apply_schedule_maps_to_rows_batched(
+                self.model_rows_all,
+                on_done=self._apply_filter,
+            )
             
         except Exception:
             logger.exception("Ошибка применения карт графиков")
@@ -2194,9 +2205,16 @@ class TimesheetPage(tk.Frame):
         if not self._active_header_id:
             return
     
-        full = load_timesheet_full_by_header_id(
-            int(self._active_header_id)
-        )
+        try:
+            full = load_timesheet_full_by_header_id(
+                int(self._active_header_id)
+            )
+        except Exception:
+            logger.exception(
+                "Не удалось загрузить состояние блокировки header_id=%s",
+                self._active_header_id,
+            )
+            return
     
         if not full:
             return
@@ -2329,23 +2347,20 @@ class TimesheetPage(tk.Frame):
     ):
 
         self._stop_load_stream()
+        self._loading = True
     
         # --- 1. Разрешаем контекст -------------------------------------------
-        ctx = self._loaded_context or {}
+
+        # Приоритет: явные аргументы -> живые контролы окна -> сохранённый контекст.
+        live = self._capture_current_context()
     
-        hdr_id = header_id or self._active_header_id or self._load_header_id
+        hdr_id = header_id or self._active_header_id
     
-        object_id = object_id if object_id is not None else (
-            self._init_object_id or ctx.get("object_id")
-        )
-        object_addr = object_addr if object_addr is not None else (
-            self._init_object_addr or ctx.get("object_addr")
-        )
-        department = department if department is not None else (
-            self._init_department or ctx.get("department")
-        )
-        year = year if year is not None else self._init_year or ctx.get("year")
-        month = month if month is not None else self._init_month or ctx.get("month")
+        object_id = object_id if object_id is not None else (live.get("object_id") or "")
+        object_addr = object_addr if object_addr is not None else (live.get("object_addr") or "")
+        department = department if department is not None else (live.get("department") or "")
+        year = year if year is not None else live.get("year")
+        month = month if month is not None else live.get("month")
     
         # --- 2. Мета табеля ---------------------------------------------------
         meta = None
@@ -2378,8 +2393,35 @@ class TimesheetPage(tk.Frame):
             self._load_version = None
             self._load_iter = None
             self._load_key = None
+            self._load_buffer = []
+            self._loading = False
+    
+            self.model_rows_all = []
+            self.model_rows = []
+            self._selected_row_keys.clear()
+            self._dirty = False
+    
             self.grid.set_rows([])
             self._set_load_progress(0, 0)
+    
+            self.lock_level = 0
+            self.locked_at = None
+            self.locked_by = None
+            self._locked_hours_snapshot.clear()
+            self._apply_lock_state()
+    
+            self._loaded_context = {
+                "department": normalize_spaces(department or ""),
+                "year": int(year or self._safe_get_year()),
+                "month": int(month or (self.cmb_month.current() + 1)),
+                "object_addr": str(object_addr or "").strip(),
+                "object_id": str(object_id or "").strip(),
+                "header_id": None,
+            }
+    
+            self._reload_brigadier_filter_data()
+            self._recalc_object_total()
+            self._update_selected_count()
             return
     
         # --- 3. Состояние загрузки -------------------------------------------
@@ -2413,30 +2455,51 @@ class TimesheetPage(tk.Frame):
             self._load_failed("Не удалось открыть табель. Попробуйте ещё раз.")
             return
     
-        self.after(0, self._stream_next_chunk)
+        self._load_token += 1
+        token = self._load_token
+        self._version_checked_at = 0.0
+        self.after(1, lambda: self._stream_next_chunk(token))
 
-    def _stream_next_chunk(self):
+    def _stream_next_chunk(self, token=None):
+        # Тик от предыдущего табеля: молча выходим, новый генератор не трогаем.
+        if token != self._load_token:
+            return
+    
         it = self._load_iter
         if it is None:
             return
     
-        try:
-            version = get_timesheet_header_version(self._load_header_id)
-        except Exception:
-            logger.exception("Не удалось проверить версию табеля header_id=%s", self._load_header_id)
-            self._stop_load_stream()
-            self._load_failed("Не удалось проверить состояние табеля. Откройте его заново.")
-            return
+        # Версию проверяем не чаще раза в _STREAM_VERSION_CHECK_S:
+        # иначе на каждые 20 строк уходит лишний round-trip к БД.
+        now = time.monotonic()
+        if now - self._version_checked_at >= _STREAM_VERSION_CHECK_S:
+            self._version_checked_at = now
     
-        if (
-            version is not None
-            and self._load_version is not None
-            and version != self._load_version
-        ):
-            logger.info("Табель header_id=%s изменён во время загрузки", self._load_header_id)
-            self._stop_load_stream()
-            self.after(0, self._reload_after_external_save)
-            return
+            try:
+                version = get_timesheet_header_version(self._load_header_id)
+            except Exception:
+                logger.exception(
+                    "Не удалось проверить версию табеля header_id=%s",
+                    self._load_header_id,
+                )
+                self._stop_load_stream()
+                self._load_failed(
+                    "Не удалось проверить состояние табеля. Откройте его заново."
+                )
+                return
+    
+            if (
+                version is not None
+                and self._load_version is not None
+                and version != self._load_version
+            ):
+                logger.info(
+                    "Табель header_id=%s изменён во время загрузки",
+                    self._load_header_id,
+                )
+                self._stop_load_stream()
+                self.after(1, self._reload_after_external_save)
+                return
     
         finished = False
         failed = False
@@ -2448,11 +2511,14 @@ class TimesheetPage(tk.Frame):
                 finished = True
                 break
             except Exception:
-                logger.exception("Ошибка чтения страницы табеля header_id=%s", self._load_header_id)
+                logger.exception(
+                    "Ошибка чтения страницы табеля header_id=%s",
+                    self._load_header_id,
+                )
                 failed = True
                 break
     
-            self._stream_insert_row(row)
+            self._stream_collect_row(row)
             self._load_done += 1
     
         if failed:
@@ -2467,38 +2533,17 @@ class TimesheetPage(tk.Frame):
             self._stream_finish()
             return
     
-        # self.after(0, ...) вместо QTimer.singleShot — возвращаем управление
-        # в главный цикл tkinter, окно перерисовывается и не залипает.
-        self.after(0, self._stream_next_chunk)
+        # after(1), а не after(0): нулевая цепочка таймеров в Tk выполняется
+        # раньше обработки событий сокета и душит сама себя.
+        self.after(1, lambda: self._stream_next_chunk(token))
 
-    def _stream_build_column_map(self):
-        """
-        Карта колонок грида: 31 день подряд, начиная с _STREAM_COL_HOURS,
-        затем итоги и график. Всё, что выходит за columnCount(), просто
-        не заполняется — метод безопасен для грида с меньшим числом колонок.
-        """
-        hours_count = 31
-        base = _STREAM_COL_HOURS
-        limit = int(self.table.columnCount())
-    
-        def col(index):
-            return index if 0 <= index < limit else None
-    
-        return {
-            "hours": [c for c in (col(base + i) for i in range(hours_count)) if c is not None],
-            "total_days": col(base + hours_count),
-            "total_hours": col(base + hours_count + 1),
-            "night_hours": col(base + hours_count + 2),
-            "overtime_day": col(base + hours_count + 3),
-            "overtime_night": col(base + hours_count + 4),
-            "work_schedule": col(base + hours_count + 5),
-        }
-
-    def _stream_insert_row(self, row):
+    def _stream_collect_row(self, row):
     
         self._load_buffer.append(row)
 
+    @staticmethod
     def _format_number(value):
+
         """4.0 -> '4', 7.5 -> '7.5', None -> ''."""
         if value is None:
             return ""
@@ -2513,7 +2558,16 @@ class TimesheetPage(tk.Frame):
         self._load_buffer = []
     
         self._set_load_progress(len(rows), max(self._load_total, len(rows)))
-        self._apply_loaded_rows(rows)
+        try:
+            self._apply_loaded_rows(rows)
+        except Exception:
+            logger.exception("Не удалось отобразить загруженный табель")
+            self._loading = False
+            self._grid_refresh(rows_changed=False)
+            self._load_failed(
+                "Табель загружен, но не удалось отобразить строки.\n"
+                "Подробности — в логе приложения."
+            )
     
     def _apply_loaded_rows(self, rows):
         model = [to_grid_row(r) for r in rows]
@@ -2521,16 +2575,86 @@ class TimesheetPage(tk.Frame):
         self.model_rows_all = list(model)
         self.model_rows = list(model)
         self._selected_row_keys.clear()
+        self._dirty = False
+        self._loading = False
+        self._reload_attempts = 0
     
         grid = self.grid
-        grid.set_rows(model)
+        grid.set_rows(self.model_rows)
         grid.set_schedule_highlight_enabled(bool(self.var_show_schedule.get()))
+    
+        # Контекст открытого табеля — нужен для откатов контролов
+        # и для последующих перезагрузок без потери адреса/подразделения.
+        oid, addr, dep, yr, mo = (self._load_key or (None, None, None, 0, 0))
+        self._loaded_context = {
+            "department": normalize_spaces(dep or ""),
+            "year": int(yr or self._safe_get_year()),
+            "month": int(mo or (self.cmb_month.current() + 1)),
+            "object_addr": str(addr or "").strip(),
+            "object_id": str(oid or "").strip(),
+            "header_id": self._active_header_id,
+        }
+    
+        self._reload_brigadier_filter_data()
+        self._recalc_object_total()
+        self._update_selected_count()
+    
+        # Блокировка и снимок дней 1–15 — иначе первое сохранение
+        # упадёт с «табель закрыт в другом окне».
+        self._load_lock_state()
+        self._capture_locked_hours_snapshot()
+        self._apply_lock_state()
+    
+        self._set_status_text(
+            f"Загружено: {datetime.now().strftime('%d.%m.%Y %H:%M:%S')}",
+            fg="#bbdefb",
+        )
+    
+        self.after(200, self._post_load_checks)
+    
+    def _post_load_checks(self):
+        """
+        Предупреждения, которые показывал старый монолитный загрузчик:
+        подозрительные часы и уволенные сотрудники в табеле.
+        """
+        if not self.model_rows_all:
+            return
+    
+        year, month = self.get_year_month()
+    
+        try:
+            suspicious = find_suspicious_cells(self.model_rows_all, year, month)
+        except Exception:
+            logger.exception("Не удалось проверить подозрительные значения после загрузки")
+            suspicious = []
+    
+        if suspicious:
+            self._show_suspicious_warning_on_load(suspicious)
+    
+        try:
+            fired = find_fired_employees_in_timesheet(self.model_rows_all, year, month)
+        except TypeError:
+            logger.warning(
+                "find_fired_employees_in_timesheet: неожиданная сигнатура, "
+                "проверка уволенных пропущена"
+            )
+            fired = []
+        except Exception:
+            logger.exception("Не удалось проверить уволенных после загрузки")
+            fired = []
+    
+        if fired:
+            self._show_fired_employees_warning_on_load(fired, year, month)
     
     def _stop_load_stream(self):
         """
-        Обязательно вызывать при переключении табеля и в closeEvent.
+        Обязательно вызывать при переключении табеля и в destroy().
         Закрывает генератор, а его блок finally вернёт соединение в пул.
         """
+
+        self._load_token += 1
+        self._load_header_id = None
+   
         it = getattr(self, "_load_iter", None)
         self._load_iter = None
     
@@ -2546,6 +2670,17 @@ class TimesheetPage(tk.Frame):
         key = getattr(self, "_load_key", None)
         if not key:
             return
+
+        self._reload_attempts += 1
+        if self._reload_attempts > 3:
+            self._reload_attempts = 0
+            self._loading = False
+            self._load_failed(
+                "Табель меняется слишком часто. "
+                "Закройте и откройте его заново."
+            )
+            return
+    
     
         object_id, object_addr, department, year, month = key
         self._load_existing_rows(object_id, object_addr, department, year, month)
@@ -2554,6 +2689,8 @@ class TimesheetPage(tk.Frame):
     def _load_failed(self, message):
         logger.error("Загрузка табеля прервана: %s", message)
         self._load_iter = None
+        self._loading = False
+        self._load_buffer = []
         self._set_load_progress(self._load_done, self._load_total)
         messagebox.showwarning("Табель", message)
     
@@ -5047,13 +5184,6 @@ class TimesheetPage(tk.Frame):
             if lock_validation_error:
                 return fail(lock_validation_error)
     
-                lock_validation_error = (
-                    self._validate_locked_hours_before_save()
-                )
-    
-                if lock_validation_error:
-                    return fail(lock_validation_error)
-            # Изменения здесь: используем точные строки из полей ввода
             object_addr = self.cmb_address.get().strip()
             object_id = self.cmb_object_id.get().strip()
             year, month = self.get_year_month()
