@@ -2396,7 +2396,7 @@ class TimesheetPage(tk.Frame):
             int(meta["month"]),
         )
     
-        self.<grid>.set_rows([])
+        self.grid.set_rows([])
         self._set_load_progress(0, self._load_total)
         self._load_buffer = []
     
