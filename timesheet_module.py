@@ -2332,18 +2332,18 @@ class TimesheetPage(tk.Frame):
             loaded_rows: List[Dict[str, Any]] = []
 
             if self._active_header_id:
-                full = load_timesheet_full_by_header_id(self._active_header_id)
+                meta = load_timesheet_header_meta(self._active_header_id)
 
-                if full:
-                    self.lock_level = int(full.get("lock_level") or 0)
-                    self.locked_at = full.get("locked_at")
-                    self.locked_by = full.get("locked_by")
-                if full:
-                    hist_dep = normalize_spaces(full.get("department") or dep)
-                    hist_addr = normalize_spaces(full.get("object_addr") or addr)
-                    hist_oid = normalize_spaces(full.get("object_id") or oid)
-                    hist_year = int(full.get("year") or year)
-                    hist_month = int(full.get("month") or month)
+                if meta:
+                    self.lock_level = int(meta.get("lock_level") or 0)
+                    self.locked_at = meta.get("locked_at")
+                    self.locked_by = meta.get("locked_by")
+
+                    hist_dep = normalize_spaces(meta.get("department") or dep)
+                    hist_addr = normalize_spaces(meta.get("object_addr") or addr)
+                    hist_oid = normalize_spaces(meta.get("object_id") or oid)
+                    hist_year = int(meta.get("year") or year)
+                    hist_month = int(meta.get("month") or month)
 
                     self._suppress_events = True
                     try:
@@ -2366,12 +2366,16 @@ class TimesheetPage(tk.Frame):
                     finally:
                         self._suppress_events = False
 
-                    if self.owner_user_id is None and full.get("user_id"):
-                        self.owner_user_id = int(full["user_id"])
+                    if self.owner_user_id is None and meta.get("user_id"):
+                        self.owner_user_id = int(meta["user_id"])
 
                     loaded_rows = [
                         normalize_row_record(row, hist_year, hist_month)
-                        for row in (full.get("rows") or [])
+                        for row in iter_timesheet_rows_stream(
+                            int(self._active_header_id),
+                            hist_year,
+                            hist_month,
+                        )
                     ]
                     year, month = hist_year, hist_month
                 else:
