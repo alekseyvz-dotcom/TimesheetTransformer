@@ -17,6 +17,7 @@ from openpyxl.utils import get_column_letter
 from virtual_timesheet_grid import VirtualTimesheetGrid
 from timesheet_stream import (
     load_timesheet_header_meta,
+    load_timesheet_header_meta_by_id,
     iter_timesheet_rows_paged,
     get_timesheet_header_version,
 )
