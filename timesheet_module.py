@@ -14,6 +14,7 @@ from openpyxl.worksheet.page import PageMargins
 from openpyxl.utils import get_column_letter
 
 from virtual_timesheet_grid import VirtualTimesheetGrid
+from timesheet_stream import iter_timesheet_rows_stream
 
 from timesheet_common import (
     MAX_HOURS_PER_DAY,
@@ -2381,13 +2382,8 @@ class TimesheetPage(tk.Frame):
                 if user_id:
                     loaded_rows = [
                         normalize_row_record(row, year, month)
-                        for row in load_timesheet_rows_from_db(
-                            object_id=oid or None,
-                            object_addr=addr,
-                            department=dep,
-                            year=year,
-                            month=month,
-                            user_id=user_id,
+                        for row in iter_timesheet_rows_stream(
+                            self._active_header_id, year, month
                         )
                     ]
 
