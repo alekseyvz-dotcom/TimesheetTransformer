@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import tkinter as tk
+import tkinter.messagebox as messagebox
 from tkinter import filedialog, messagebox, ttk
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
@@ -2316,68 +2317,89 @@ class TimesheetPage(tk.Frame):
         self.lock_level = db_lock_level
         return None
 
-    def _load_existing_rows(self, object_id, object_addr, department, year, month):
+    def _load_existing_rows(
+        self,
+        object_id=None,
+        object_addr=None,
+        department=None,
+        year=None,
+        month=None,
+        header_id=None,
+    ):
 
         self._stop_load_stream()
     
-        year = int(year)
-        month = int(month)
-        self._load_key = (object_id, object_addr, department, year, month)
+        # --- 1. Разрешаем контекст -------------------------------------------
+        ctx = self._loaded_context or {}
     
+        hdr_id = header_id or self._active_header_id or self._load_header_id
+    
+        object_id = object_id if object_id is not None else (
+            self._init_object_id or ctx.get("object_id")
+        )
+        object_addr = object_addr if object_addr is not None else (
+            self._init_object_addr or ctx.get("object_addr")
+        )
+        department = department if department is not None else (
+            self._init_department or ctx.get("department")
+        )
+        year = year if year is not None else self._init_year or ctx.get("year")
+        month = month if month is not None else self._init_month or ctx.get("month")
+    
+        # --- 2. Мета табеля ---------------------------------------------------
+        meta = None
         try:
-            meta = load_timesheet_header_meta(
-                object_id,
-                object_addr,
-                department,
-                year,
-                month,
-                self.current_user_id,
-            )
+            if hdr_id:
+                meta = load_timesheet_header_meta_by_id(int(hdr_id))
+    
+            if meta is None and object_addr and year and month:
+                meta = load_timesheet_header_meta(
+                    object_id or "",
+                    object_addr,
+                    department or "",
+                    int(year),
+                    int(month),
+                    self.owner_user_id,
+                )
         except Exception:
-            logger.exception("Не удалось загрузить заголовок табеля")
-            self._load_failed("Не удалось получить заголовок табеля. Попробуйте открыть его заново.")
+            logger.exception(
+                "Не удалось загрузить заголовок табеля (header_id=%r, object_addr=%r)",
+                hdr_id, object_addr,
+            )
+            self._load_failed("Не удалось получить заголовок табеля. Откройте его заново.")
             return
     
-        # Табеля за этот месяц ещё нет — штатная ситуация, не ошибка.
         if not meta:
+            # Табеля ещё нет — штатная ситуация для нового месяца.
             self._load_header_id = None
             self._load_total = 0
             self._load_done = 0
             self._load_version = None
             self._load_iter = None
+            self._load_key = None
     
-            self.table.blockSignals(True)
-            try:
-                self.table.setRowCount(0)
-            finally:
-                self.table.blockSignals(False)
-    
+            self.tree.delete(*self.tree.get_children())
             self._set_load_progress(0, 0)
             return
     
+        # --- 3. Состояние загрузки -------------------------------------------
         self._load_header_id = int(meta["id"])
+        self._active_header_id = int(meta["id"])
         self._load_total = int(meta["row_count"])
         self._load_done = 0
         self._load_version = meta["updated_at"]
+        self._load_key = (
+            meta["object_id"],
+            meta["object_addr"],
+            meta["department"],
+            int(meta["year"]),
+            int(meta["month"]),
+        )
     
-        # Карта колонок считается один раз на загрузку, а не на каждую строку.
-        self._stream_cols = self._stream_build_column_map()
-    
-        # Сортировку выключаем на всё время наполнения: при включённой
-        # сортировке каждая вставка вызывает переупорядочивание грида
-        # и на 100+ строках это заметно тормозит.
-        self._stream_sorting_was_on = bool(self.table.isSortingEnabled())
-        if self._stream_sorting_was_on:
-            self.table.setSortingEnabled(False)
-    
-        self.table.blockSignals(True)
-        try:
-            self.table.setRowCount(0)
-        finally:
-            self.table.blockSignals(False)
-    
+        self.tree.delete(*self.tree.get_children())
         self._set_load_progress(0, self._load_total)
     
+        # --- 4. Поток ---------------------------------------------------------
         try:
             self._load_iter = iter_timesheet_rows_paged(
                 self._load_header_id,
@@ -2390,7 +2412,7 @@ class TimesheetPage(tk.Frame):
             self._load_failed("Не удалось открыть табель. Попробуйте ещё раз.")
             return
     
-        QTimer.singleShot(0, self._stream_next_chunk)
+        self.after(0, self._stream_next_chunk)
 
     def _stream_next_chunk(self):
         it = self._load_iter
@@ -2541,14 +2563,12 @@ class TimesheetPage(tk.Frame):
         object_id, object_addr, department, year, month = key
         self._load_existing_rows(object_id, object_addr, department, year, month)
     
+
     def _load_failed(self, message):
         logger.error("Загрузка табеля прервана: %s", message)
         self._load_iter = None
         self._set_load_progress(self._load_done, self._load_total)
-        try:
-            QMessageBox.warning(self, "Табель", message)
-        except Exception:
-            pass
+        messagebox.showwarning("Табель", message)
     
     def _set_load_progress(self, done, total):
         self._load_progress_text = (
@@ -2556,7 +2576,6 @@ class TimesheetPage(tk.Frame):
             if total
             else f"Загрузка табеля: {done} строк"
         )
-    
         set_status = getattr(self.app_ref, "set_status", None)
         if callable(set_status):
             try:
