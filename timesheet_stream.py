@@ -27,6 +27,48 @@ _SQL_ROWS = """
     ORDER BY r.fio, r.tbn
 """
 
+_SQL_HEADER_META = """
+    SELECT
+        h.id,
+        COALESCE(h.object_id, '')  AS object_id,
+        COALESCE(h.object_addr, '') AS object_addr,
+        COALESCE(h.department, '') AS department,
+        h.year,
+        h.month,
+        h.user_id,
+        COALESCE(h.lock_level, 0) AS lock_level,
+        h.locked_at,
+        h.locked_by
+    FROM public.timesheet_headers h
+    WHERE h.id = %s
+"""
+
+
+def load_timesheet_header_meta(header_id: int) -> Optional[Dict[str, Any]]:
+    """
+    Читает только заголовок табеля: одна строка, ~200 байт ответа.
+    Заменяет тяжёлый load_timesheet_full_by_header_id при открытии табеля.
+    """
+    with db_cursor(dict_rows=True) as (_conn, cur):
+        cur.execute(_SQL_HEADER_META, (int(header_id),))
+        row = cur.fetchone()
+
+    if not row:
+        return None
+
+    return {
+        "id": int(row["id"]),
+        "object_id": row.get("object_id") or "",
+        "object_addr": row.get("object_addr") or "",
+        "department": row.get("department") or "",
+        "year": int(row["year"]),
+        "month": int(row["month"]),
+        "user_id": int(row["user_id"]) if row.get("user_id") is not None else None,
+        "lock_level": int(row.get("lock_level") or 0),
+        "locked_at": row.get("locked_at"),
+        "locked_by": row.get("locked_by"),
+    }
+
 
 def iter_timesheet_rows_stream(
     header_id: int,
