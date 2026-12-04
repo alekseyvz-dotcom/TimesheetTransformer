@@ -2378,8 +2378,7 @@ class TimesheetPage(tk.Frame):
             self._load_version = None
             self._load_iter = None
             self._load_key = None
-    
-            self.<grid>.set_rows([])
+            self.grid.set_rows([])
             self._set_load_progress(0, 0)
             return
     
@@ -2523,7 +2522,7 @@ class TimesheetPage(tk.Frame):
         self.model_rows = list(model)
         self._selected_row_keys.clear()
     
-        grid = self.<grid>
+        grid = self.grid
         grid.set_rows(model)
         grid.set_schedule_highlight_enabled(bool(self.var_show_schedule.get()))
     
