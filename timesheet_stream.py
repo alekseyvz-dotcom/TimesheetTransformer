@@ -445,6 +445,29 @@ def load_timesheet_rows_chunked(
 
     return chunks
 
+def to_grid_row(item: Mapping[str, Any]) -> Dict[str, Any]:
+    """
+    Приводит строку из iter_timesheet_rows_paged к формату
+    VirtualTimesheetGrid.set_rows():
+      hours   — list длиной 31, None вместо пустых ячеек;
+      _totals — ключи days/hours/night_hours/ot_day/ot_night,
+                ровно то, что читает _draw_row и replace_timesheet_rows;
+      work_schedule — для подсказки по ФИО.
+    """
+    return {
+        "fio": item.get("fio") or "",
+        "tbn": item.get("tbn") or "",
+        "hours": list(item.get("hours") or []),
+        "_totals": {
+            "days": item.get("total_days"),
+            "hours": item.get("total_hours"),
+            "night_hours": item.get("night_hours"),
+            "ot_day": item.get("overtime_day"),
+            "ot_night": item.get("overtime_night"),
+        },
+        "work_schedule": item.get("work_schedule") or "",
+    }
+
 
 __all__ = [
     "STREAM_CHUNK_SIZE",
