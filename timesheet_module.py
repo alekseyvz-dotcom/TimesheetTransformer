@@ -14,7 +14,11 @@ from openpyxl.worksheet.page import PageMargins
 from openpyxl.utils import get_column_letter
 
 from virtual_timesheet_grid import VirtualTimesheetGrid
-from timesheet_stream import iter_timesheet_rows_stream
+from timesheet_stream import (
+    load_timesheet_header_meta,
+    iter_timesheet_rows_paged,
+    get_timesheet_header_version,
+)
 
 from timesheet_common import (
     MAX_HOURS_PER_DAY,
@@ -120,6 +124,15 @@ TS_COLORS.setdefault("accent", "#2f74c0")
 TS_COLORS.setdefault("warning", "#c97a20")
 TS_COLORS.setdefault("btn_save_bg", "#2f74c0")
 TS_COLORS.setdefault("btn_save_fg", "#ffffff")
+
+        # Сколько строк дорисовывать за один тик событийного цикла.
+_STREAM_ROWS_PER_TICK = 20
+        
+        # Индексы первых колонок грида.
+        # Если у тебя перед ФИО есть колонка с номером строки — поставь 1 и 2.
+_STREAM_COL_FIO = 0
+_STREAM_COL_TBN = 1
+_STREAM_COL_HOURS = 2
 
 
 def _set_timesheet_tab_title(app_ref, key: str, header: Dict[str, Any]):
@@ -542,9 +555,14 @@ class TimesheetPage(tk.Frame):
 
         self._auto_save_job = None
         self._auto_save_delay_ms = 20000
-        self._saving = False
-        self._save_queued = False
-        
+        self._load_iter = None
+        self._load_header_id = None
+        self._load_total = 0
+        self._load_done = 0
+        self._load_version = None
+        self._load_key = None
+        self._load_progress_text = ""
+      
         self._fit_job = None
         self._filter_job = None
 
@@ -2298,159 +2316,254 @@ class TimesheetPage(tk.Frame):
         self.lock_level = db_lock_level
         return None
 
-    def _load_existing_rows(self):
-        self._reset_lock_state()
+    def _load_existing_rows(self, object_id, object_addr, department, year, month):
+
+        self._stop_load_stream()
     
-        self.model_rows_all.clear()
-        self.model_rows = self.model_rows_all
-        self._clear_schedule_cache()
-        self._employment_period_cache.clear()
-        self._selected_row_keys.clear()
-        self._update_selected_count()
+        year = int(year)
+        month = int(month)
+        self._load_key = (object_id, object_addr, department, year, month)
     
         try:
-            self.grid.set_selected_indices(set())
+            meta = load_timesheet_header_meta(
+                object_id,
+                object_addr,
+                department,
+                year,
+                month,
+                self.current_user_id,
+            )
+        except Exception:
+            logger.exception("Не удалось загрузить заголовок табеля")
+            self._load_failed("Не удалось получить заголовок табеля. Попробуйте открыть его заново.")
+            return
+    
+        # Табеля за этот месяц ещё нет — штатная ситуация, не ошибка.
+        if not meta:
+            self._load_header_id = None
+            self._load_total = 0
+            self._load_done = 0
+            self._load_version = None
+            self._load_iter = None
+    
+            self.table.blockSignals(True)
+            try:
+                self.table.setRowCount(0)
+            finally:
+                self.table.blockSignals(False)
+    
+            self._set_load_progress(0, 0)
+            return
+    
+        self._load_header_id = int(meta["id"])
+        self._load_total = int(meta["row_count"])
+        self._load_done = 0
+        self._load_version = meta["updated_at"]
+    
+        # Карта колонок считается один раз на загрузку, а не на каждую строку.
+        self._stream_cols = self._stream_build_column_map()
+    
+        # Сортировку выключаем на всё время наполнения: при включённой
+        # сортировке каждая вставка вызывает переупорядочивание грида
+        # и на 100+ строках это заметно тормозит.
+        self._stream_sorting_was_on = bool(self.table.isSortingEnabled())
+        if self._stream_sorting_was_on:
+            self.table.setSortingEnabled(False)
+    
+        self.table.blockSignals(True)
+        try:
+            self.table.setRowCount(0)
+        finally:
+            self.table.blockSignals(False)
+    
+        self._set_load_progress(0, self._load_total)
+    
+        try:
+            self._load_iter = iter_timesheet_rows_paged(
+                self._load_header_id,
+                year=int(meta["year"]),
+                month=int(meta["month"]),
+                with_schedule=True,
+            )
+        except Exception:
+            logger.exception("Не удалось открыть поток загрузки строк табеля")
+            self._load_failed("Не удалось открыть табель. Попробуйте ещё раз.")
+            return
+    
+        QTimer.singleShot(0, self._stream_next_chunk)
+
+    def _stream_next_chunk(self):
+        it = self._load_iter
+        if it is None:
+            return
+    
+        try:
+            version = get_timesheet_header_version(self._load_header_id)
+        except Exception:
+            logger.exception("Не удалось проверить версию табеля header_id=%s", self._load_header_id)
+            self._stop_load_stream()
+            self._load_failed("Не удалось проверить состояние табеля. Откройте его заново.")
+            return
+    
+        if (
+            version is not None
+            and self._load_version is not None
+            and version != self._load_version
+        ):
+            logger.info("Табель header_id=%s изменён во время загрузки", self._load_header_id)
+            self._stop_load_stream()
+            self.after(0, self._reload_after_external_save)
+            return
+    
+        finished = False
+        failed = False
+    
+        for _ in range(_STREAM_ROWS_PER_TICK):
+            try:
+                row = next(it)
+            except StopIteration:
+                finished = True
+                break
+            except Exception:
+                logger.exception("Ошибка чтения страницы табеля header_id=%s", self._load_header_id)
+                failed = True
+                break
+    
+            self._stream_insert_row(row)
+            self._load_done += 1
+    
+        if failed:
+            self._load_iter = None
+            self._load_failed("Ошибка загрузки табеля. Откройте его заново.")
+            return
+    
+        self._set_load_progress(self._load_done, self._load_total)
+    
+        if finished:
+            self._load_iter = None
+            self._stream_finish()
+            return
+    
+        # self.after(0, ...) вместо QTimer.singleShot — возвращаем управление
+        # в главный цикл tkinter, окно перерисовывается и не залипает.
+        self.after(0, self._stream_next_chunk)
+
+    def _stream_build_column_map(self):
+        """
+        Карта колонок грида: 31 день подряд, начиная с _STREAM_COL_HOURS,
+        затем итоги и график. Всё, что выходит за columnCount(), просто
+        не заполняется — метод безопасен для грида с меньшим числом колонок.
+        """
+        hours_count = 31
+        base = _STREAM_COL_HOURS
+        limit = int(self.table.columnCount())
+    
+        def col(index):
+            return index if 0 <= index < limit else None
+    
+        return {
+            "hours": [c for c in (col(base + i) for i in range(hours_count)) if c is not None],
+            "total_days": col(base + hours_count),
+            "total_hours": col(base + hours_count + 1),
+            "night_hours": col(base + hours_count + 2),
+            "overtime_day": col(base + hours_count + 3),
+            "overtime_night": col(base + hours_count + 4),
+            "work_schedule": col(base + hours_count + 5),
+        }
+
+    def _stream_insert_row(self, row):
+        hours = row.get("hours") or []
+        day_values = [
+            "" if i >= len(hours) or hours[i] is None else str(hours[i])
+            for i in range(31)
+        ]
+    
+        values = (
+            row.get("fio") or "",
+            row.get("tbn") or "",
+            *day_values,
+            _format_number(row.get("total_days")),
+            _format_number(row.get("total_hours")),
+            _format_number(row.get("overtime_day")),
+            _format_number(row.get("overtime_night")),
+            "",   # колонка del (кнопка/иконка удаления)
+        )
+    
+        self.tree.insert("", "end", values=values)
+
+    def _format_number(value):
+        """4.0 -> '4', 7.5 -> '7.5', None -> ''."""
+        if value is None:
+            return ""
+        if isinstance(value, float):
+            if value.is_integer():
+                return str(int(value))
+            return f"{value:g}"
+        return str(value)
+
+    def _stream_finish(self):
+        if self._stream_sorting_was_on:
+            self.table.setSortingEnabled(True)
+            self._stream_sorting_was_on = False
+    
+        self._set_load_progress(self._load_done, max(self._load_total, self._load_done))
+    
+        # Пересчёт итогов, если у тебя он вынесен в отдельный метод:
+        # после наполнения грида имеет смысл один раз прогнать его целиком.
+        recalc = getattr(self, "_recalc_totals", None)
+        if callable(recalc):
+            try:
+                recalc()
+            except Exception:
+                logger.exception("Не удалось пересчитать итоги после загрузки табеля")
+    
+    def _stop_load_stream(self):
+        """
+        Обязательно вызывать при переключении табеля и в closeEvent.
+        Закрывает генератор, а его блок finally вернёт соединение в пул.
+        """
+        it = getattr(self, "_load_iter", None)
+        self._load_iter = None
+    
+        if it is None:
+            return
+    
+        try:
+            it.close()
+        except Exception:
+            logger.exception("Не удалось корректно закрыть поток загрузки табеля")
+    
+    def _reload_after_external_save(self):
+        key = getattr(self, "_load_key", None)
+        if not key:
+            return
+    
+        object_id, object_addr, department, year, month = key
+        self._load_existing_rows(object_id, object_addr, department, year, month)
+    
+    def _load_failed(self, message):
+        logger.error("Загрузка табеля прервана: %s", message)
+        self._load_iter = None
+        self._set_load_progress(self._load_done, self._load_total)
+        try:
+            QMessageBox.warning(self, "Табель", message)
         except Exception:
             pass
-
-        addr = normalize_spaces(self.cmb_address.get() or "")
-        oid = normalize_spaces(self.cmb_object_id.get() or "")
-        year, month = self.get_year_month()
-        dep = normalize_spaces(self.cmb_department.get() or "")
-
-        self._reload_brigadier_filter_data()
-
-        if dep == "Все":
-            self.grid.set_rows(self.model_rows)
-            self._recalc_object_total()
-            self._loaded_context = self._capture_current_context()
-            self._dirty = False
-            self._apply_lock_state()
-            return
-
-        try:
-            loaded_rows: List[Dict[str, Any]] = []
-
-            if self._active_header_id:
-                meta = load_timesheet_header_meta(self._active_header_id)
-
-                if meta:
-                    self.lock_level = int(meta.get("lock_level") or 0)
-                    self.locked_at = meta.get("locked_at")
-                    self.locked_by = meta.get("locked_by")
-
-                    hist_dep = normalize_spaces(meta.get("department") or dep)
-                    hist_addr = normalize_spaces(meta.get("object_addr") or addr)
-                    hist_oid = normalize_spaces(meta.get("object_id") or oid)
-                    hist_year = int(meta.get("year") or year)
-                    hist_month = int(meta.get("month") or month)
-
-                    self._suppress_events = True
-                    try:
-                        self._ensure_department_option(hist_dep)
-                        self.cmb_department.set(hist_dep or "Все")
-                        self.spn_year.delete(0, "end")
-                        self.spn_year.insert(0, str(hist_year))
-                        if 1 <= hist_month <= 12:
-                            self.cmb_month.current(hist_month - 1)
-
-                        self._ensure_address_option(hist_addr)
-                        self.cmb_address.set(hist_addr)
-                        self._sync_object_id_values_silent()
-                        if hist_oid:
-                            values = list(self.cmb_object_id.cget("values") or [])
-                            if hist_oid not in values:
-                                values.append(hist_oid)
-                                self.cmb_object_id.config(values=values)
-                            self.cmb_object_id.set(hist_oid)
-                    finally:
-                        self._suppress_events = False
-
-                    if self.owner_user_id is None and meta.get("user_id"):
-                        self.owner_user_id = int(meta["user_id"])
-
-                    loaded_rows = [
-                        normalize_row_record(row, hist_year, hist_month)
-                        for row in iter_timesheet_rows_stream(
-                            int(self._active_header_id),
-                            hist_year,
-                            hist_month,
-                        )
-                    ]
-                    year, month = hist_year, hist_month
-                else:
-                    self._active_header_id = None
-
-            if not self._active_header_id:
-                user_id = self._safe_current_user_id()
-                if user_id:
-                    loaded_rows = [
-                        normalize_row_record(row, year, month)
-                        for row in iter_timesheet_rows_stream(
-                            self._active_header_id, year, month
-                        )
-                    ]
-
-                    resolved_header_id = find_timesheet_header_id(
-                        object_id=oid or None,
-                        object_addr=addr,
-                        department=dep,
-                        year=year,
-                        month=month,
-                        user_id=user_id,
-                    )
-                    self._active_header_id = resolved_header_id
-                    if self._active_header_id:
-                        self._load_lock_state()
-
-            for rec in loaded_rows:
-                rec["work_schedule"] = self._get_employee_work_schedule(
-                    rec.get("fio", ""),
-                    rec.get("tbn", ""),
-                )
-
-            self._apply_schedule_maps_to_rows(loaded_rows)
-            self.model_rows_all.extend(loaded_rows)
-            self._recalc_all_row_totals()
-            self._apply_filter()
-
-            employees_for_check = []
-            for rec in self.model_rows_all:
-                fio = normalize_spaces(rec.get("fio") or "")
-                tbn = normalize_tbn(rec.get("tbn"))
-                if fio or tbn:
-                    employees_for_check.append((fio, tbn))
-
+    
+    def _set_load_progress(self, done, total):
+        self._load_progress_text = (
+            f"Загрузка табеля: {done} из {total} строк"
+            if total
+            else f"Загрузка табеля: {done} строк"
+        )
+    
+        set_status = getattr(self.app_ref, "set_status", None)
+        if callable(set_status):
             try:
-                fired_rows = find_fired_employees_in_timesheet(
-                    employees=employees_for_check,
-                    year=year,
-                    month=month,
-                )
-                if fired_rows:
-                    self.after(
-                        250,
-                        lambda rows=fired_rows, y=year, m=month: self._show_fired_employees_warning_on_load(rows, y, m),
-                    )
+                set_status(self._load_progress_text)
             except Exception:
-                logger.exception("Ошибка проверки уволенных сотрудников при открытии табеля")
-
-            suspicious = find_suspicious_cells(self.model_rows_all, year, month)
-            if suspicious:
-                self.after(250, lambda s=suspicious: self._show_suspicious_warning_on_load(s))
-
-            self._loaded_context = self._capture_current_context()
-            self._loaded_context["header_id"] = self._active_header_id
-            self._dirty = False
-            
-            self._capture_locked_hours_snapshot()
-            self._apply_lock_state()
-        except Exception as e:
-            logger.exception("Ошибка загрузки табеля из БД")
-            messagebox.showerror("Загрузка", f"Не удалось загрузить табель из БД:\n{e}", parent=self)
-            self.grid.set_rows(self.model_rows)
-            self._recalc_object_total()
-
+                pass
+    
     # --------------------------------------------------------
     # Фильтр / итоги
     # --------------------------------------------------------
