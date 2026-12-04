@@ -2379,7 +2379,7 @@ class TimesheetPage(tk.Frame):
             self._load_iter = None
             self._load_key = None
     
-            self.tree.delete(*self.tree.get_children())
+            self.<grid>.set_rows([])
             self._set_load_progress(0, 0)
             return
     
@@ -2397,8 +2397,9 @@ class TimesheetPage(tk.Frame):
             int(meta["month"]),
         )
     
-        self.tree.delete(*self.tree.get_children())
+        self.<grid>.set_rows([])
         self._set_load_progress(0, self._load_total)
+        self._load_buffer = []
     
         # --- 4. Поток ---------------------------------------------------------
         try:
@@ -2495,24 +2496,8 @@ class TimesheetPage(tk.Frame):
         }
 
     def _stream_insert_row(self, row):
-        hours = row.get("hours") or []
-        day_values = [
-            "" if i >= len(hours) or hours[i] is None else str(hours[i])
-            for i in range(31)
-        ]
     
-        values = (
-            row.get("fio") or "",
-            row.get("tbn") or "",
-            *day_values,
-            _format_number(row.get("total_days")),
-            _format_number(row.get("total_hours")),
-            _format_number(row.get("overtime_day")),
-            _format_number(row.get("overtime_night")),
-            "",   # колонка del (кнопка/иконка удаления)
-        )
-    
-        self.tree.insert("", "end", values=values)
+        self._load_buffer.append(row)
 
     def _format_number(value):
         """4.0 -> '4', 7.5 -> '7.5', None -> ''."""
@@ -2525,20 +2510,22 @@ class TimesheetPage(tk.Frame):
         return str(value)
 
     def _stream_finish(self):
-        if self._stream_sorting_was_on:
-            self.table.setSortingEnabled(True)
-            self._stream_sorting_was_on = False
+        rows = self._load_buffer
+        self._load_buffer = []
     
-        self._set_load_progress(self._load_done, max(self._load_total, self._load_done))
+        self._set_load_progress(len(rows), max(self._load_total, len(rows)))
+        self._apply_loaded_rows(rows)
     
-        # Пересчёт итогов, если у тебя он вынесен в отдельный метод:
-        # после наполнения грида имеет смысл один раз прогнать его целиком.
-        recalc = getattr(self, "_recalc_totals", None)
-        if callable(recalc):
-            try:
-                recalc()
-            except Exception:
-                logger.exception("Не удалось пересчитать итоги после загрузки табеля")
+    def _apply_loaded_rows(self, rows):
+        model = [to_grid_row(r) for r in rows]
+    
+        self.model_rows_all = list(model)
+        self.model_rows = list(model)
+        self._selected_row_keys.clear()
+    
+        grid = self.<grid>
+        grid.set_rows(model)
+        grid.set_schedule_highlight_enabled(bool(self.var_show_schedule.get()))
     
     def _stop_load_stream(self):
         """
